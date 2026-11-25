@@ -21,8 +21,8 @@ SYNTHS = "1" * 32
 VOCALS = "0" * 8 + "1" * 8 + "0" * 16
 
 
-def make_study(root, verdict="confident", micro=None, mix=True, key=True, title="Track"):
-    folder = root / "Artist" / ("%s [124 Am 8A]" % title)
+def make_study(root, verdict="confident", micro=None, mix=True, key=True, title="Track", artist="Artist"):
+    folder = root / artist / ("%s [124 Am 8A]" % title)
     sd = folder / "Track_124bpm_stems"
     sd.mkdir(parents=True)
     for n in ("drums_kick", "drums_hh", "bass", "synths", "vocals"):
@@ -384,3 +384,129 @@ def test_the_transitions_say_hits_after_a_drumless_section_and_warn_on_a_shaky_g
     md = studyreport.to_markdown(studyreport.report_data(st, *studyreport.read_micro(st)))
     assert "- Bar 16†, the bar before **Breakdown**: drums come in (20 hits; the section had none in its usual bar)." in md
     assert md.count("may be the line itself, a bar late") == 1
+
+
+@pytest.fixture
+def library_root(tmp_path, monkeypatch):
+    """Three artists; B/Four's grid is chance-level and C/Six is at 98 bpm, outside the genre."""
+    make_study(tmp_path, micro=artist_micro(0.3, 0.17, "i VI"), title="One", artist="A")
+    make_study(tmp_path, micro=artist_micro(0.5, 0.25, "VI i"), title="Two", artist="A")
+    make_study(tmp_path, micro=artist_micro(0.7, 0.3, "i VI"), title="Three", artist="B")
+    make_study(tmp_path, verdict="chance-level", micro=artist_micro(0.9, 0.9, "i iv", reliable=False), title="Four", artist="B")
+    make_study(tmp_path, micro=artist_micro(0.1, 0.2, "i VII"), title="Five", artist="C")
+    six = make_study(tmp_path, micro=artist_micro(0.95, 0.95, "i VI"), title="Six", artist="C")
+    al = six / "Track_124bpm_stems" / "alignment.json"
+    rec = json.loads(al.read_text())
+    rec["result"]["bpm"] = 98.0
+    al.write_text(json.dumps(rec))
+    for sd in tmp_path.glob("*/*/Track_124bpm_stems"):
+        (sd / ".stem-model").write_text(study.STEM_MODEL_CURRENT + "\n")
+    monkeypatch.setattr(study, "STUDIES_ROOTS", [study.Root("t", tmp_path)])
+    return tmp_path
+
+
+def _lib():
+    libs, failed = studyreport.report_all()
+    assert len(libs) == 1
+    return libs[0], failed
+
+
+def test_library_medians_over_the_genre_leave_out_the_outlier_and_unreliable_grids_for_bar_1_fields(library_root):
+    lib, failed = _lib()
+    assert failed == [] and lib["studies"] == 6 and lib["artists_n"] == 3 and lib["genre_tracks"] == 5
+    assert [o["title"] for o in lib["outliers"]] == ["C/Six"] and "26.0 under the library median 124" in lib["outliers"][0]["why"]
+    agg = {g["field"]: g for g in lib["aggregates"]}
+    duty, on1 = agg["bass_duty"], agg["bass_on1"]
+    assert (duty["median"], duty["used"], duty["of"], duty["q1"], duty["q3"]) == (0.5, 5, 5, 0.2, 0.8)      # Six left out
+    assert (on1["median"], on1["used"], on1["left_out_grid"]) == (0.225, 4, ["B/Four"])
+    side = {a["artist"]: a for a in lib["artists"]}
+    assert (side["B"]["tracks"], side["B"]["reliable"], side["B"]["medians"]["bass_on1"]) == (2, 1, {"median": 0.3, "used": 1})
+    assert side["C"]["outliers"] == ["Six"] and side["C"]["medians"]["bass_duty"]["median"] == 0.525     # the artist's own
+    md = studyreport.library_markdown(lib)
+    assert md.startswith("# Melodic techno/house: library report\n") and "not a second genre" in md
+    assert "- C/Six: 98 bpm, 26.0 under the library median 124 (more than 8 away)" in md
+    assert "| bass duty | shift-invariant | 0.50 | 0.20-0.80 | 0.10-0.90 | used 5 of 5 | - |" in md
+    assert "| bass onsets on step 1 | bar-1-dependent | 0.23 |" in md and "| used 4 of 5 | unreliable grid 1 |" in md
+    assert "| B | 2 | 1 |" in md and "| C (outlier: Six) | 2 | 2 |" in md
+    assert "| 8A | Am | 5 | 0 |" in md and "5 published, 0 detected, 0 with no key." in md
+
+
+def test_library_trends_count_tracks_and_artists_and_say_too_few(library_root):
+    lib, _ = _lib()
+    k = {g["kind"]: g for g in lib["patterns"]}
+    loops = k["chord loop (numerals, any rotation)"]
+    first = loops["values"][0]
+    assert first["pattern"] in ("i VI", "VI i") and first["tracks"] == ["A/One", "A/Two", "B/Three"] and first["artists"] == ["A", "B"]
+    assert loops["of"] == 5 and loops["artists_of"] == 3 and loops["too_few"]
+    assert k["drum role pattern (16 steps)"]["left_out"]["unreliable grid"] == ["B/Four"]
+    md = studyreport.library_markdown(lib)
+    assert "| micro | chord loop (numerals, any rotation) | 5 tracks, 3 artists (" in md and "**too few: rests on 5 tracks**" in md
+    assert ": 3 tracks, 2 artists" in md and "| 2 classes, 2 tracks |" in md
+
+
+def test_library_data_quality_names_the_flagged_tracks_and_what_each_median_used(library_root):
+    sd = library_root / "C" / "Five [124 Am 8A]" / "Track_124bpm_stems"
+    (sd / "bass.flac").write_bytes(b"changed")                                   # micro.json is now stale
+    (library_root / "A" / "Two [124 Am 8A]" / "Track_124bpm_stems" / "micro.json").unlink()
+    lib, _ = _lib()
+    md = studyreport.library_markdown(lib)
+    dq = md.split("## Data quality")[1]
+    assert "1 of 6 tracks" in dq and "- **chance-level downbeat** (1): B: Four" in dq
+    assert "| bass onsets on step 1 | 3 | 5 | 1 | 1 |" in dq and "| bpm | 5 | 5 | 0 | 0 |" in dq
+    assert "- **micro** (1): A: Two" in dq and "- C/Five: changed since: bass.flac" in dq
+    assert "- **drums** (6): A: One, Two; B: Four, Three; C: Five, Six" in dq and "none: every listed study could be read" in dq
+
+
+def test_old_stems_without_drums_are_counted_apart(library_root):
+    sd = library_root / "A" / "One [124 Am 8A]" / "Track_124bpm_stems"
+    (sd / ".stem-model").write_text("htdemucs\n")
+    dq = studyreport.library_markdown(_lib()[0]).split("## Data quality")[1]
+    assert "- **drums, old stems** (1): stems from an older separation model" in dq and "re-split" in dq and ": A: One" in dq
+    assert "- **drums** (5 more): A: Two; B: Four, Three; C: Five, Six" in dq
+
+
+def test_dry_run_lists_every_track_artist_and_library_file_and_writes_nothing(library_root, capsys):
+    assert study.main(["report", "--all", "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert all(line.startswith("would write ") for line in lines) and len(lines) == 6 + 3 + 1
+    assert sum(line.endswith("/report.md") for line in lines) == 6
+    assert sorted(line for line in lines if line.endswith("_artist.md")) == [
+        "would write %s" % (library_root / a / "_artist.md") for a in "ABC"]
+    assert lines[-1] == "would write %s" % (library_root / "_library.md")
+    assert not list(library_root.rglob("*.md"))
+
+
+def test_all_writes_every_file_and_stdout_is_the_library(library_root, capsys):
+    assert study.main(["report", "--all", "--write"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 10 and all(line.startswith("wrote ") for line in out)
+    text = (library_root / "_library.md").read_text()
+    assert (library_root / "B" / "_artist.md").read_text().startswith("# B: artist report")
+    assert (library_root / "A" / "One [124 Am 8A]" / "report.md").read_text().startswith("# A - One\n")
+    assert study.main(["report", "--all"]) == 0 and capsys.readouterr().out == text
+    data = json.loads((study.main(["report", "--all", "--json"]), capsys.readouterr().out)[1])
+    assert data["kind"] == "study_report_all" and data["libraries"][0]["kind"] == "library_report" and data["failed"] == []
+
+
+def test_a_broken_study_is_skipped_and_reported_and_the_run_exits_1(library_root, capsys):
+    sj = library_root / "B" / "Three [124 Am 8A]" / "Track_124bpm_stems" / "sections.json"
+    rec = json.loads(sj.read_text())
+    del rec["sections"][0]["label"]
+    sj.write_text(json.dumps(rec))
+    assert study.main(["report", "--all", "--dry-run"]) == 1
+    cap = capsys.readouterr()
+    assert len(cap.out.splitlines()) == 5 + 3 + 1 and "Three [124 Am 8A]/report.md" not in cap.out
+    assert "skipped B/Three: KeyError" in cap.err and "1 studies failed and were skipped" in cap.err
+    lib, failed = _lib()
+    assert [f["title"] for f in failed] == ["Three"]
+    md = studyreport.library_markdown(lib)
+    assert "- B/Three: KeyError" in md and "6 unreadable" not in md and "1 unreadable" in md
+
+
+def test_name_artist_and_all_are_one_of_three(library_root, capsys):
+    assert study.main(["report", "--all", "--artist", "A"]) == 2
+    assert study.main(["report", "One", "--all"]) == 2
+    assert study.main(["report", "--all", "--write", "--dry-run"]) == 2
+    assert "one of the three" in capsys.readouterr().err
+    assert study.main(["report", "--artist", "A", "--dry-run"]) == 0
+    assert capsys.readouterr().out == "would write %s\n" % (library_root / "A" / "_artist.md")

@@ -916,27 +916,309 @@ def artist_markdown(a: dict) -> str:
     return "\n".join(L) + "\n"
 
 
+# ---- the library report
+
+LIBRARY_KIND = "library_report"
+GENRE = "melodic techno/house"
+# The library is one genre (the user's decision, 2026-11-21). A study whose measured tempo is this far from the library's
+# median sits outside it: it is listed as an outlier and left out of the distributions and trends, not made a second genre.
+OUTLIER_BPM = 8.0
+# A pattern kind that fewer tracks qualify for (a reliable grid, a published key, the layer) is too few to call a trend.
+TREND_MIN_TRACKS = 10
+# The kick's offset against the grid's beats: a warp map moves it, so it leaves out unreliable grids like the bar-1 fields.
+LIBRARY_AGGREGATES = AGGREGATES + (("kick_late_ms", "kick against the grid, ms (+ late)", True, "%+.1f"),)
+SHORT = {"bpm": "bpm", "length_bars": "bars", "n_sections": "sections", "median_section": "section bars",
+         "drop_ratio": "D2/D1", "kickout_bars": "kick-out bars", "kickout_at": "kick-out at", "bass_entry_at": "bass in at",
+         "bass_duty": "bass duty", "bass_onsets": "bass onsets/bar", "bars_per_chord": "bars/chord",
+         "synth_onsets": "synth onsets/bar", "vocal_share": "vocal share", "phrase_lines": "8-bar lines",
+         "bass_on1": "bass on 1", "vocal_beat1": "vocal on beat 1"}
+
+
+def _late_class(ms):
+    return "on the grid (within 5 ms)" if abs(ms) < 5 else "late 5-15 ms" if 5 <= ms < 15 else \
+        "late 15 ms or more" if ms >= 15 else "early 5 ms or more"
+
+
+LIBRARY_KINDS = (("micro", "kick timing", "kick late_ms (drums.json)", True, False, False,
+                  lambda x: None if x["kick_late_ms"] is None else _late_class(x["kick_late_ms"])),)
+
+
+def _grid_reason(why: str) -> str:
+    return ("chance-level downbeat" if "chance-level" in why else "warp map" if "warp map" in why else
+            "no alignment.json" if why.startswith("no alignment.json") else "alignment.json unreadable")
+
+
+def _by_artist(names: list[tuple[str, str]]) -> str:
+    """`Bodzin: A, B; Einmusik: C` for [(artist, title)]."""
+    by = {}
+    for artist, title in names:
+        by.setdefault(artist, []).append(title)
+    return "; ".join("%s: %s" % (a, ", ".join(sorted(ts))) for a, ts in sorted(by.items(), key=lambda kv: kv[0].casefold()))
+
+
+def library_data(label: str, path, artists: list[dict], unreadable: list[dict]) -> dict:
+    """The library report (the genre report) as one record, from the artist records (artist_summary) of every analysed
+    study under one root and the studies that could not be read ({artist, title, why})."""
+    rows = [dict(x, title="%s/%s" % (a["artist"], x["title"])) for a in artists for x in a["rows"]]      # unique names
+    who = {x["title"]: x["artist"] for x in rows}
+    bpm_med = _median([x["bpm"] for x in rows])
+    outliers = []
+    for x in rows:
+        if x["bpm"] is not None and bpm_med is not None and abs(x["bpm"] - bpm_med) > OUTLIER_BPM:
+            outliers.append({"title": x["title"], "bpm": x["bpm"], "listed_bpm": x["listed_bpm"],
+                             "why": "%g bpm, %.1f %s the library median %g (more than %g away)%s" % (
+                                 x["bpm"], abs(x["bpm"] - bpm_med), "over" if x["bpm"] > bpm_med else "under", bpm_med,
+                                 OUTLIER_BPM, "" if x["listed_bpm"] is None else ", %g listed" % x["listed_bpm"])})
+    out = {o["title"] for o in outliers}
+    genre = [x for x in rows if x["title"] not in out]
+    keys = {}
+    for x in genre:
+        if x["camelot"]:
+            k = keys.setdefault(x["camelot"], {"camelot": x["camelot"], "key": x["key"], "published": 0, "detected": 0})
+            k["published" if x["key_reliable"] else "detected"] += 1
+    pats = pattern_kinds(genre, PATTERN_KINDS + LIBRARY_KINDS)
+    for g in pats:
+        g["artists_of"] = len({who[t] for v in g["values"] for t in v["tracks"]})
+        g["too_few"] = g["of"] < TREND_MIN_TRACKS
+        for v in g["values"]:
+            v["artists"] = sorted({who[t] for t in v["tracks"]})
+    side = []
+    for a in artists:
+        side.append({"artist": a["artist"], "tracks": len(a["rows"]), "reliable": sum(x["reliable"] for x in a["rows"]),
+                     "unreadable": len(a["unreadable"]),
+                     "outliers": [x["title"] for x in a["rows"] if "%s/%s" % (a["artist"], x["title"]) in out],
+                     "medians": {g["field"]: {"median": g["median"], "used": g["used"]} for g in a["aggregates"]}})
+    missing = {}
+    for x in rows:
+        for m in x["missing"]:
+            missing.setdefault(m["layer"], []).append(x["title"])
+    quality = {"flagged": [{"title": x["title"], "why": x["grid_why"]} for x in rows if not x["reliable"]],
+               "unreadable": unreadable, "missing": missing,
+               "old_stems_no_drums": [x["title"] for x in rows if x["old_stems"] and x["title"] in missing.get("drums", [])],
+               "old_stems": sum(x["old_stems"] for x in rows),
+               "micro_stale": [{"title": x["title"], "why": x["micro_stale"]} for x in rows if x["micro_stale"]]}
+    return {"kind": LIBRARY_KIND, "version": 1, "genre": GENRE, "root": label, "path": str(path), "rule": BAR1_RULE,
+            "studies": len(rows), "artists_n": len(artists), "bpm_median": bpm_med, "outlier_bpm": OUTLIER_BPM,
+            "outliers": outliers, "genre_tracks": len(genre), "artists": side,
+            "aggregates": aggregates(genre, LIBRARY_AGGREGATES),
+            "keys": sorted(keys.values(), key=lambda k: (int(k["camelot"][:-1]), k["camelot"][-1])),
+            "no_key": sum(1 for x in genre if not x["camelot"]), "patterns": pats, "trend_min": TREND_MIN_TRACKS,
+            "quality": quality, "rows": rows}
+
+
+def _split(title: str) -> tuple[str, str]:
+    artist, _, name = title.partition("/")
+    return artist, name
+
+
+def library_markdown(lib: dict) -> str:
+    q = lib["quality"]
+    unread = ", %d unreadable" % len(q["unreadable"]) if q["unreadable"] else ""
+    L = ["# Melodic techno/house: library report", "",
+         "Generated by `roadie study report --all` from the records of the %d analysed studies by %d artists under `%s`%s; "
+         "a rebuild overwrites it (notes go to the vault). Each track's report is `report.md` in its folder, each artist's "
+         "`_artist.md` in theirs." % (lib["studies"], lib["artists_n"], lib["path"], unread), "",
+         "This is the genre report: the library is taken as one genre, %s. A study that sits clearly outside it (here: a "
+         "measured tempo more than %g bpm from the library's median) is listed under Outliers and left out of the "
+         "distributions and trends; it is not a second genre." % (lib["genre"], lib["outlier_bpm"]), "",
+         lib["rule"] + " The kick's timing against the grid leaves out unreliable grids too: it is read against the "
+         "grid's beats, which a warp map moves.", "", "## Outliers", ""]
+    L += ["- %s: %s" % (o["title"], o["why"]) for o in lib["outliers"]] or [
+        "none: every study is within %g bpm of the median %s." % (lib["outlier_bpm"], _num(lib["bpm_median"]))]
+    fields = [g for g in lib["aggregates"] if g["field"] in SHORT]
+    L += ["", "## Artists side by side", "",
+          "Each artist's medians, as in their `_artist.md`: over all their tracks (outliers included), a bar-1-dependent "
+          "one (marked ¹) over the tracks with a reliable grid only. A median that did not use every track gives the "
+          "number it used in brackets; `-` is no track.", "",
+          "| Artist | Tracks | Reliable grid | " + " | ".join(SHORT[g["field"]] + ("¹" if g["bar1"] else "") for g in fields)
+          + " |", "|---|---|---|" + "---|" * len(fields)]
+    for a in sorted(lib["artists"], key=lambda a: a["artist"].casefold()):
+        cells = []
+        for g in fields:
+            m = a["medians"].get(g["field"]) or {}
+            cells.append("-" if not m.get("used") else _num(m["median"], g["fmt"]) + (
+                "" if m["used"] == a["tracks"] else " (%d)" % m["used"]))
+        extra = ([" %d unreadable" % a["unreadable"]] if a["unreadable"] else []) + (
+            [" outlier: %s" % ", ".join(a["outliers"])] if a["outliers"] else [])
+        L.append("| %s%s | %d | %d | %s |" % (a["artist"], " (%s)" % ";".join(extra).strip() if extra else "", a["tracks"],
+                                              a["reliable"], " | ".join(cells)))
+    L += ["", "## Distributions", "",
+          "Over the %d tracks of the genre (outliers left out). Quartiles are the medians of the lower and upper halves."
+          % lib["genre_tracks"], "", "| Measure | Kind | Median | Quartiles | Range | Used | Left out |",
+          "|---|---|---|---|---|---|---|"]
+    for g in lib["aggregates"]:
+        fmt = g["fmt"]
+        left = (["unreliable grid %d" % len(g["left_out_grid"])] if g["left_out_grid"] else []) + (
+            ["no value %d" % len(g["no_value"])] if g["no_value"] else [])
+        L.append("| %s | %s | %s | %s | %s | used %d of %d | %s |" % (
+            g["name"], "bar-1-dependent" if g["bar1"] else "shift-invariant",
+            _num(g["median"], fmt) if g["used"] else "- (no track)",
+            "%s-%s" % (_num(g["q1"], fmt), _num(g["q3"], fmt)) if g["q1"] is not None else "-",
+            "%s-%s" % (_num(g["min"], fmt), _num(g["max"], fmt)) if g["used"] else "-",
+            g["used"], g["of"], "; ".join(left) or "-"))
+    L += ["", "### Keys", "", "Published keys (online, tagged or by ear) and detected ones (the key module's estimate) "
+          "apart: a detected key stays out of harmony (chord numerals), as in the artist reports.", "",
+          "| Camelot | Key | Published | Detected |", "|---|---|---|---|"]
+    L += ["| %s | %s | %d | %d |" % (k["camelot"], k["key"], k["published"], k["detected"]) for k in lib["keys"]]
+    L += ["", "%d published, %d detected, %d with no key." % (sum(k["published"] for k in lib["keys"]),
+                                                             sum(k["detected"] for k in lib["keys"]), lib["no_key"])]
+    L += ["", "## Trends", "",
+          "Each kind of pattern over the genre's tracks that qualify for it (the layer it needs, a reliable grid for "
+          "16-step lines and the kick's timing, a key that is not only detected for chord numerals; chord loops compare "
+          "up to rotation). Shared: the classes found in 2 or more artists, with their tracks and artists. A kind that "
+          "fewer than %d tracks qualify for is too few to call a trend, and says so." % lib["trend_min"], "",
+          "| Scope | Kind | Out of | Shared across artists | In one artist only | Left out |", "|---|---|---|---|---|---|"]
+    for g in lib["patterns"]:
+        shared = [v for v in g["values"] if len(v["artists"]) >= 2]
+        alone = [v for v in g["values"] if len(v["artists"]) < 2]
+        cell = "; ".join("%s: %d tracks, %d artists" % (v["pattern"], len(v["tracks"]), len(v["artists"]))
+                         for v in shared[:8]) or "none"
+        if len(shared) > 8:
+            cell += "; %d more shared classes" % (len(shared) - 8)
+        left = "; ".join("%s %d" % (k, len(v)) for k, v in g["left_out"].items()) or "-"
+        L.append("| %s | %s | %d tracks, %d artists (%s)%s | %s | %s | %s |" % (
+            g["scope"], g["kind"], g["of"], g["artists_of"], g["qualifiers"],
+            ("; **too few: rests on %d tracks**" % g["of"]) if g["too_few"] else "", cell,
+            "%d classes, %d tracks" % (len(alone), len({t for v in alone for t in v["tracks"]})) if alone else "-", left))
+    L += ["", "## Data quality", ""]
+    flagged = q["flagged"]
+    L += ["### Grid-unreliable tracks", "",
+          "%d of %d tracks (outliers included): their bar-1-dependent numbers are marked %s in their reports and left out "
+          "of those medians." % (len(flagged), lib["studies"], FLAG), ""]
+    reasons = {}
+    for x in flagged:
+        for w in x["why"]:
+            reasons.setdefault(_grid_reason(w), []).append(_split(x["title"]))
+    L += ["- **%s** (%d): %s" % (r, len(ns), _by_artist(ns)) for r, ns in sorted(reasons.items())] or ["none"]
+    L += ["", "### Tracks each median used", "", "| Measure | Used | Of | Unreliable grid | No value |", "|---|---|---|---|---|"]
+    L += ["| %s | %d | %d | %d | %d |" % (g["name"], g["used"], g["of"], len(g["left_out_grid"]), len(g["no_value"]))
+          for g in lib["aggregates"]]
+    L += ["", "### Unreadable studies", ""]
+    L += ["- %s/%s: %s" % (u["artist"], u["title"], u["why"]) for u in q["unreadable"]] or [
+        "none: every listed study could be read"]
+    L += ["", "### Missing layers", ""]
+    if q["old_stems_no_drums"]:
+        L.append("- **drums, old stems** (%d): stems from an older separation model with no drums layer; they need a "
+                 "re-split (studies/08), then `roadie drums`: %s" % (
+                     len(q["old_stems_no_drums"]), _by_artist([_split(t) for t in q["old_stems_no_drums"]])))
+    for layer, ts in sorted(q["missing"].items()):
+        if layer == "drums":
+            ts = [t for t in ts if t not in q["old_stems_no_drums"]]
+        if ts:
+            L.append("- **%s** (%d%s): %s" % (layer, len(ts), " more" if layer == "drums" and q["old_stems_no_drums"] else "",
+                                             _by_artist([_split(t) for t in ts])))
+    if not q["missing"]:
+        L.append("none")
+    L += ["", "### Stale micro", ""]
+    L += ["- %s: %s" % (s["title"], "; ".join(s["why"])) for s in q["micro_stale"]] or ["none"]
+    if q["old_stems"]:
+        L += ["", "%d of %d studies have stems from an older separation model (current: %s)." % (
+            q["old_stems"], lib["studies"], studymod.STEM_MODEL_CURRENT)]
+    return "\n".join(L) + "\n"
+
+
+def report_all(roots=None, emit=None) -> tuple[list[dict], list[dict]]:
+    """Every analysed study's report.md, every artist's _artist.md and each root's _library.md, in that order, handed to
+    `emit(path, text)` as each is made. A study that cannot be read or reported is skipped and returned among the
+    failures ({artist, title, path, why}); its artist's report and the library list it as unreadable. Returns (the
+    library records, the failures)."""
+    roots = studymod._roots(roots)
+    emit = emit or (lambda path, text: None)
+    libs, failed = [], []
+    for root in roots:
+        refs = [r for r in studymod.find_studies([root]) if r.analysed]
+        if not refs:
+            continue
+        by_folder, fails = {}, []
+        for r in refs:
+            artist = by_folder.setdefault(r.root.parent, (r.artist, [], []))
+            try:
+                st, d = study_record(r, roots)
+                text, row = to_markdown(d), track_row(st, d)
+            except Exception as e:      # one bad record must not stop a library run: reported, skipped, exit non-zero
+                why = _why(e)
+                artist[2].append({"title": r.title, "why": why})
+                fails.append({"artist": r.artist, "title": r.title, "path": str(r.root), "why": why})
+                continue
+            artist[1].append(row)
+            emit(st.root / "report.md", text)
+        artists = []
+        for folder, (name, rows, unreadable) in by_folder.items():
+            if rows:
+                a = artist_summary(name, folder, rows, unreadable)
+                artists.append(a)
+                emit(Path(folder) / "_artist.md", artist_markdown(a))
+        lib = library_data(root.label, root.path, artists, fails)
+        libs.append(lib)
+        emit(Path(root.path) / "_library.md", library_markdown(lib))
+        failed += fails
+    return libs, failed
+
+
+def _main_all(args) -> int:
+    write_failed = []
+
+    def emit(path, text):
+        if args.dry_run:
+            print("would write %s" % path, flush=True)
+        elif args.write:
+            try:
+                where = write_file(path, text)
+                if not args.json:
+                    print("wrote %s" % where, flush=True)
+            except READ_ERRORS as e:
+                write_failed.append(str(path))
+                print("study: report: could not write %s: %s" % (path, _why(e)), file=sys.stderr, flush=True)
+
+    libs, failed = report_all(None, emit)
+    if not libs:
+        print("study: report: no analysed study under %s" % ", ".join(
+            "%s=%s" % (r.label, r.path) for r in studymod._roots(None)), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"kind": "study_report_all", "version": 1, "libraries": libs, "failed": failed},
+                         indent=2, ensure_ascii=False))
+    elif not args.write and not args.dry_run:
+        print("\n".join(library_markdown(lib) for lib in libs), end="")
+    for f in failed:
+        print("study: report: skipped %s/%s: %s" % (f["artist"], f["title"], f["why"]), file=sys.stderr)
+    if failed or write_failed:
+        print("study: report: %d studies failed and were skipped, %d files could not be written" % (
+            len(failed), len(write_failed)), file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(args) -> int:
-    """`roadie study report` (args from study.py's parser: name or --artist, write, json)."""
-    if bool(getattr(args, "artist", None)) == bool(args.name):
-        print("study: report: give a study name or --artist <name>, one of the two", file=sys.stderr)
+    """`roadie study report` (args from study.py's parser: name, --artist or --all; --write, --dry-run, --json)."""
+    every, dry = getattr(args, "all", False), getattr(args, "dry_run", False)
+    if sum(map(bool, (args.name, getattr(args, "artist", None), every))) != 1:
+        print("study: report: give a study name, --artist <name> or --all, one of the three", file=sys.stderr)
         return 2
+    if dry and args.write:
+        print("study: report: --dry-run writes nothing: give it or --write, not both", file=sys.stderr)
+        return 2
+    if every:
+        return _main_all(args)
     try:
         if args.artist:
             data = artist_data(args.artist)
             text = artist_markdown(data)
-            where = write_file(Path(data["folder"]) / "_artist.md", text) if args.write else None
+            path = Path(data["folder"]) / "_artist.md"
         else:
             st = studymod.load_study(args.name)
             mc, why = read_micro(st)
             data = report_data(st, mc, why)
             text = to_markdown(data)
-            where = write_report(st, text) if args.write else None
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.CalledProcessError) as e:
+            path = st.root / "report.md"
+        where = write_file(path, text) if args.write else None
+    except READ_ERRORS as e:
         print("study: report: %s" % (e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else e),
               file=sys.stderr)
         return 1
-    if args.json:
+    if dry:
+        print("would write %s" % path)
+    elif args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
     elif where:
         print("wrote %s" % where)

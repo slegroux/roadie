@@ -915,8 +915,11 @@ def main(argv=None) -> int:
     rep = sub.add_parser("report", help="one study's report as Markdown: structure, mix and micro, from the records (studyreport.py)")
     rep.add_argument("name", nargs="?", help="a title under the studies root, or a path")
     rep.add_argument("--artist", help="the artist report instead: every analysed study of this artist (`label:Artist` picks a root)")
-    rep.add_argument("--write", action="store_true", help="write report.md into the study folder, or _artist.md into the artist's "
-                                                         "(a pCloud study through rclone)")
+    rep.add_argument("--all", action="store_true", help="every report: each analysed study's report.md, each artist's _artist.md "
+                                                       "and the library's _library.md (stdout: _library.md only)")
+    rep.add_argument("--write", action="store_true", help="write report.md into the study folder, _artist.md into the artist's, "
+                                                         "or with --all every file (a pCloud study through rclone)")
+    rep.add_argument("--dry-run", action="store_true", help="print one line per file it would write, and write nothing")
     rep.add_argument("--json", action="store_true", help="print the report's record as JSON")
     args = ap.parse_args(argv)
     if args.cmd == "report":
