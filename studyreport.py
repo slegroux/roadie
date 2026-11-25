@@ -619,7 +619,8 @@ def track_row(st: studymod.Study, d: dict) -> dict:
     kick = S.get("kick") or {}
     longest = max(kick.get("out") or [], key=lambda o: o["bars"], default=None)
     bass_entry = (S.get("bass") or {}).get("entry_bar")
-    row = {"title": st.title, "path": str(st.root), "bpm": st.bpm, "key": (d["key"] or {}).get("short"),
+    row = {"title": st.title, "artist": st.artist, "path": str(st.root), "bpm": st.bpm, "listed_bpm": st.listed_bpm,
+           "key": (d["key"] or {}).get("short"),
            "camelot": (d["key"] or {}).get("camelot"), "key_source": (d["key"] or {}).get("source"),
            "verdict": d["grid"]["verdict"], "reliable": d["grid"]["reliable"], "old_stems": st.stem_model != studymod.STEM_MODEL_CURRENT,
            "length_bars": length, "sections": [(s["label"], s["bars"]) for s in secs],
@@ -667,7 +668,18 @@ def track_row(st: studymod.Study, d: dict) -> dict:
     row["key_reliable"] = bool(d["key"]) and (d["key"] or {}).get("source") != "detected"
     row["missing"] = d["missing"]
     row["caveats"] = [c for c in d["caveats"] if c.startswith("micro:")]
+    row["grid_why"] = d["grid"]["why"]
+    row["micro_stale"] = d.get("micro_stale") or []
+    row["kick_late_ms"] = kick_late_ms(st)
     return row
+
+
+def kick_late_ms(st: studymod.Study) -> float | None:
+    """Where the kick sits against the aligner's grid (drums.json: the median raw offset of the hits of the named kick
+    role with the most hits, ms, positive late); None without drums.json or a named kick role with a value."""
+    kick = (((st.layers["drums"].data or {}).get("stems") or {}).get("kick") or {})
+    roles = [r for r in kick.get("roles") or [] if r.get("named") and isinstance(r.get("late_ms"), (int, float))]
+    return max(roles, key=lambda r: r.get("hits") or 0)["late_ms"] if roles else None
 
 
 # (field, label, bar-1-dependent, format)
@@ -682,6 +694,21 @@ AGGREGATES = (("bpm", "bpm", False, "%g"), ("length_bars", "length, bars", False
               ("phrase_lines", "boundaries on an 8-bar phrase line", True, "%.2f"),
               ("bass_on1", "bass onsets on step 1", True, "%.2f"),
               ("vocal_beat1", "vocal phrases starting on beat 1", True, "%.2f"))
+
+
+READ_ERRORS = (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.CalledProcessError)
+
+
+def study_record(ref: studymod.StudyRef, roots=None) -> tuple[studymod.Study, dict]:
+    """(the study, its report record) for one listed study: the one way the track, artist and library reports read a
+    study. Raises one of READ_ERRORS when it cannot be read."""
+    st = studymod.load_study(str(ref.root), roots)
+    mc, why = read_micro(st)
+    return st, report_data(st, mc, why)
+
+
+def _why(e: Exception) -> str:
+    return "%s: %s" % (type(e).__name__, e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else e)
 
 
 def artist_data(artist: str, roots=None) -> dict:
@@ -701,30 +728,41 @@ def artist_data(artist: str, roots=None) -> dict:
     rows, unreadable = [], []
     for r in refs:
         try:
-            st = studymod.load_study(str(r.root), roots)
-            mc, why = read_micro(st)
-            rows.append(track_row(st, report_data(st, mc, why)))
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.CalledProcessError) as e:
-            unreadable.append({"title": r.title, "why": "%s: %s" % (type(e).__name__, e)})
+            rows.append(track_row(*study_record(r, roots)))
+        except READ_ERRORS as e:
+            unreadable.append({"title": r.title, "why": _why(e)})
+    return artist_summary(refs[0].artist, refs[0].root.parent, rows, unreadable)
+
+
+def aggregates(rows: list[dict], fields=AGGREGATES) -> list[dict]:
+    """Per field: the median, quartiles and range over the rows that have a value, leaving out unreliable grids for a
+    bar-1-dependent field (BAR1_RULE), with the rows used and why the others were left out."""
+    out = []
+    for field, name, bar1, fmt in fields:
+        use = [x for x in rows if x.get(field) is not None and (x["reliable"] or not bar1)]
+        vals = sorted(x[field] for x in use)
+        med = _median(vals)
+        half = len(vals) // 2
+        q1, q3 = (_median(vals[:half]), _median(vals[len(vals) - half:])) if len(vals) >= 2 else (None, None)
+        out.append({"field": field, "name": name, "bar1": bar1, "fmt": fmt, "median": None if med is None else round(med, 3),
+                    "q1": None if q1 is None else round(q1, 3), "q3": None if q3 is None else round(q3, 3),
+                    "min": vals[0] if vals else None, "max": vals[-1] if vals else None, "used": len(use), "of": len(rows),
+                    "left_out_grid": [x["title"] for x in rows if x.get(field) is not None and bar1 and not x["reliable"]],
+                    "no_value": [x["title"] for x in rows if x.get(field) is None]})
+    return out
+
+
+def artist_summary(artist: str, folder, rows: list[dict], unreadable: list[dict]) -> dict:
+    """The artist record from its track rows (track_row) and the studies that could not be read."""
     for row in rows:
         row["n_sections"] = len(row["sections"]) or None
         row["median_section"] = _median(row["section_bars"])
-    aggs = []
-    for field, name, bar1, fmt in AGGREGATES:
-        use = [x for x in rows if x.get(field) is not None and (x["reliable"] or not bar1)]
-        out = [x["title"] for x in rows if x.get(field) is not None and bar1 and not x["reliable"]]
-        none = [x["title"] for x in rows if x.get(field) is None]
-        vals = [x[field] for x in use]
-        med = _median(vals)
-        aggs.append({"field": field, "name": name, "bar1": bar1, "fmt": fmt, "median": None if med is None else round(med, 3),
-                     "min": min(vals) if vals else None, "max": max(vals) if vals else None, "used": len(use),
-                     "of": len(rows), "left_out_grid": out, "no_value": none})
     keys = {}
     for x in rows:
         if x["camelot"]:
             keys.setdefault(x["camelot"], []).append(x["title"])
-    return {"kind": ARTIST_KIND, "version": 1, "artist": refs[0].artist, "folder": str(refs[0].root.parent),
-            "rule": BAR1_RULE, "rows": rows, "aggregates": aggs, "keys": keys, "patterns": pattern_kinds(rows),
+    return {"kind": ARTIST_KIND, "version": 1, "artist": artist, "folder": str(folder),
+            "rule": BAR1_RULE, "rows": rows, "aggregates": aggregates(rows), "keys": keys, "patterns": pattern_kinds(rows),
             "unreadable": unreadable}
 
 
@@ -761,13 +799,13 @@ PATTERN_KINDS = (
 )
 
 
-def pattern_kinds(rows: list[dict]) -> list[dict]:
+def pattern_kinds(rows: list[dict], kinds=PATTERN_KINDS) -> list[dict]:
     """Each kind of pattern across the tracks, as a full distribution: {scope, kind, of (the tracks that qualify: with the
     layer, and a reliable grid or key where the kind needs one), values [{pattern, tracks}] by count, left_out {reason:
     [titles]}, qualifiers}. A 16-step line needs a reliable grid; a chord loop in numerals a key that is not only
     detected (a detected key is to harmony what a chance-level downbeat is to bar 1)."""
     out = []
-    for scope, kind, layer, grid, key, multi, value in PATTERN_KINDS:
+    for scope, kind, layer, grid, key, multi, value in kinds:
         left = {"no %s" % layer: [], "unreliable grid": [], "detected or no key": []}
         vals, of = {}, []
         shown = {}
