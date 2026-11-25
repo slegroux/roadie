@@ -956,9 +956,10 @@ def _by_artist(names: list[tuple[str, str]]) -> str:
     return "; ".join("%s: %s" % (a, ", ".join(sorted(ts))) for a, ts in sorted(by.items(), key=lambda kv: kv[0].casefold()))
 
 
-def library_data(label: str, path, artists: list[dict], unreadable: list[dict]) -> dict:
+def library_data(label: str, path, artists: list[dict], unreadable: list[dict], not_analysed=()) -> dict:
     """The library report (the genre report) as one record, from the artist records (artist_summary) of every analysed
-    study under one root and the studies that could not be read ({artist, title, why})."""
+    study under one root, the studies that could not be read ({artist, title, why}) and the listed studies with no
+    stems folder ((artist, title))."""
     rows = [dict(x, title="%s/%s" % (a["artist"], x["title"])) for a in artists for x in a["rows"]]      # unique names
     who = {x["title"]: x["artist"] for x in rows}
     bpm_med = _median([x["bpm"] for x in rows])
@@ -993,7 +994,7 @@ def library_data(label: str, path, artists: list[dict], unreadable: list[dict]) 
         for m in x["missing"]:
             missing.setdefault(m["layer"], []).append(x["title"])
     quality = {"flagged": [{"title": x["title"], "why": x["grid_why"]} for x in rows if not x["reliable"]],
-               "unreadable": unreadable, "missing": missing,
+               "unreadable": unreadable, "not_analysed": sorted(not_analysed), "missing": missing,
                "old_stems_no_drums": [x["title"] for x in rows if x["old_stems"] and x["title"] in missing.get("drums", [])],
                "old_stems": sum(x["old_stems"] for x in rows),
                "micro_stale": [{"title": x["title"], "why": x["micro_stale"]} for x in rows if x["micro_stale"]]}
@@ -1096,6 +1097,9 @@ def library_markdown(lib: dict) -> str:
     L += ["", "### Unreadable studies", ""]
     L += ["- %s/%s: %s" % (u["artist"], u["title"], u["why"]) for u in q["unreadable"]] or [
         "none: every listed study could be read"]
+    if q["not_analysed"]:
+        L += ["", "Listed but not analysed (no stems folder, so no report): %d, %s." % (
+            len(q["not_analysed"]), _by_artist(q["not_analysed"]))]
     L += ["", "### Missing layers", ""]
     if q["old_stems_no_drums"]:
         L.append("- **drums, old stems** (%d): stems from an older separation model with no drums layer; they need a "
@@ -1126,7 +1130,8 @@ def report_all(roots=None, emit=None) -> tuple[list[dict], list[dict]]:
     emit = emit or (lambda path, text: None)
     libs, failed = [], []
     for root in roots:
-        refs = [r for r in studymod.find_studies([root]) if r.analysed]
+        listed = studymod.find_studies([root])
+        refs = [r for r in listed if r.analysed]
         if not refs:
             continue
         by_folder, fails = {}, []
@@ -1148,7 +1153,7 @@ def report_all(roots=None, emit=None) -> tuple[list[dict], list[dict]]:
                 a = artist_summary(name, folder, rows, unreadable)
                 artists.append(a)
                 emit(Path(folder) / "_artist.md", artist_markdown(a))
-        lib = library_data(root.label, root.path, artists, fails)
+        lib = library_data(root.label, root.path, artists, fails, [(r.artist, r.title) for r in listed if not r.analysed])
         libs.append(lib)
         emit(Path(root.path) / "_library.md", library_markdown(lib))
         failed += fails

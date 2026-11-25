@@ -455,6 +455,8 @@ def test_library_data_quality_names_the_flagged_tracks_and_what_each_median_used
     assert "| bass onsets on step 1 | 3 | 5 | 1 | 1 |" in dq and "| bpm | 5 | 5 | 0 | 0 |" in dq
     assert "- **micro** (1): A: Two" in dq and "- C/Five: changed since: bass.flac" in dq
     assert "- **drums** (6): A: One, Two; B: Four, Three; C: Five, Six" in dq and "none: every listed study could be read" in dq
+    (library_root / "C" / "Seven").mkdir()                                        # listed, no stems folder
+    assert "Listed but not analysed (no stems folder, so no report): 1, C: Seven." in studyreport.library_markdown(_lib()[0])
 
 
 def test_old_stems_without_drums_are_counted_apart(library_root):
