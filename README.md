@@ -46,7 +46,7 @@ roadie load <dir>/<name>_stems          # -> Ableton, tempo measured from the au
 | `roadie batch plan\|run\|verify-sources` | unattended overnight batch over many local files, stored on pCloud | `batch.py` |
 | `roadie study list\|show <name>` | the studies under the Studies folder with their bpm, key, Camelot code and what each has been analysed for (read-only, see [Reading a study](#reading-a-study)); `roadie study tag <name> --key Am` writes a study's own key and bpm | `study.py` |
 | `roadie key <study or stems folder>` | estimate the key from the bass and synths stems (an estimate, with a confidence; see [Reading a study](#reading-a-study)) | `roadie_analysis/key.py` |
-| `roadie study report <name> [--write] [--json]`, `--artist <name>` | one study's report as Markdown, from its records: bpm, key, grid reliability, section map, entries and exits, kick-outs, groove blocks, mix per section, the micro layer, and what is missing (see [Study reports and the micro layer](#study-reports-and-the-micro-layer)) | `studyreport.py` |
+| `roadie study report <name> [--write] [--json]`, `--artist <name>`, `--all [--dry-run]` | one study's report as Markdown, from its records: bpm, key, grid reliability, section map, entries and exits, kick-outs, groove blocks, mix per section, the micro layer, and what is missing (see [Study reports and the micro layer](#study-reports-and-the-micro-layer)) | `studyreport.py` |
 | `roadie micro <study or stems folder>` | per section, what the bass, the synths, the vocal and the drums play at the scale of a bar; writes `micro.json` beside `drums.json` | `roadie_analysis/micro.py` |
 | `roadie stats` | runs and distinct tracks from the local usage log | — |
 | `roadie mcp` | MCP server (stdio) for the analysis tools below; an MCP client starts it | `roadie_mcp.py` |
@@ -374,6 +374,7 @@ roadie micro "Blomqvist/More"                 # writes micro.json beside drums.j
 roadie study report "Blomqvist/More"          # the report, Markdown on stdout
 roadie study report "Blomqvist/More" --write  # ...into report.md in the study folder
 roadie study report "Blomqvist/More" --json   # the record the Markdown is made from
+roadie study report --all --dry-run           # every report.md, _artist.md and _library.md it would write
 ```
 
 **Macro is the structure, micro is each instrument's pattern at a small scale.** The report is built from the
@@ -474,6 +475,24 @@ original) counts twice; a section that switches from one chord loop to another h
 best, or every change); drums.json joins sections under 8 bars, so both rows of a joined pair show the same drum
 roles (count them once when adding up); pyin's frames are 186 ms and centred, so a note's pitch is read with up to
 68 ms of the note before it in the first frames (the median over the note damps it).
+
+**The library report.** `roadie study report --all [--write] [--dry-run] [--json]` rebuilds every report: each analysed
+study's `report.md`, each artist's `_artist.md` and `_library.md` at the root of the library (`Studies/_library.md`),
+in that order, every study read once. `--dry-run` prints one line per file it would write (`would write <path>`) and
+writes nothing; `--write` writes them one at a time as they are made, a pCloud file through rclone with a read-back;
+with neither, `_library.md` goes to stdout. A study that cannot be read is skipped and named at the end (its artist's
+report and the library list it as unreadable), and the run exits 1. A study name, `--artist` and `--all` are one of three.
+
+`_library.md` is the genre report: the library is taken as one genre, melodic techno/house. A study whose measured
+tempo is more than 8 bpm from the library's median is listed as an outlier, saying why, and left out of the
+distributions and trends (it is not a second genre). It has the artists side by side (tracks, reliable grids, and the
+artist's medians from `_artist.md`); distributions over the genre's tracks (median, quartiles, range and `used N of M`,
+the bar-1-dependent ones over reliable grids only, plus the kick's timing against the grid from `drums.json`); keys
+as a Camelot histogram with published and detected keys apart; trends, each kind of pattern from the artist report
+over the whole library with the classes found in two or more artists and how many tracks and artists each, a kind
+that fewer than 10 tracks qualify for marked too few; and data quality: every grid-unreliable track by reason, how
+many tracks each median used, unreadable studies, missing layers (the old-stems studies without drums apart: they
+need a re-split), and stale micro.
 
 ## Heavy jobs queue
 
