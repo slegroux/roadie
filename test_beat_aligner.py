@@ -801,6 +801,8 @@ class TestAlignmentCache:
         assert ba.cached_grid(d) is None
         ba.write_cache(d, {**fp, "version": "5"}, grid)
         assert ba.cached_grid(d) is None
+        ba.write_cache(d, {**fp, "version": 2}, grid)                        # phrase-aligned bar 1
+        assert ba.cached_grid(d) is None
 
     def test_changed_stem_size_invalidates(self, tmp_path):
         paths = self._paths(tmp_path)

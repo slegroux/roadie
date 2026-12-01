@@ -1167,7 +1167,7 @@ def cached_grid(stems_dir):
     only — NOT on detector, tempo override or cache version, because the
     question here is "which grid did stems2live last use on this audio",
     whatever options or Roadie it ran with: period, grid_t0 and downbeat_sec
-    mean the same in every version, and an older grid is still the one the
+    mean the same in every version from 3 on, and an older grid is still the one the
     study's .als, drums and micro layers were built on. An older version says
     so on stderr. Stale or unreadable caches give None.
     """
@@ -1185,7 +1185,9 @@ def cached_grid(stems_dir):
     want = _cache_fingerprint(paths, None, DEFAULT_DETECTOR, True)
     have = blob.get("fingerprint") or {}
     version = have.get("version")
-    if not isinstance(version, int) or version > want["version"] or _stems_id(have) != _stems_id(want):
+    # v3 is the oldest cache this repo writes; earlier ones phrase-aligned bar 1.
+    if (not isinstance(version, int) or not 3 <= version <= want["version"]
+            or _stems_id(have) != _stems_id(want)):
         return None
     res = blob.get("result") or {}
     if not all(k in res for k in ("period", "grid_t0", "downbeat_sec")):
