@@ -1155,17 +1155,23 @@ def report_all(roots=None, emit=None) -> tuple[list[dict], list[dict]]:
                 continue
             artist[1].append(row)
             emit(st.root / "report.md", text)
-        artists = []
+        artists, lost = [], []
         for folder, (name, rows, unreadable) in by_folder.items():
-            if rows:
-                try:
-                    a = artist_summary(name, folder, rows, unreadable)
-                    text = artist_markdown(a)
-                except Exception as e:  # an artist report that cannot be made is a failure, not the end of the run
-                    fails.append({"artist": name, "title": "_artist.md", "path": str(folder), "why": _why(e)})
-                    continue
-                artists.append(a)
-                emit(Path(folder) / "_artist.md", text)
+            if not rows:
+                continue
+            try:
+                a = artist_summary(name, folder, rows, unreadable)
+            except Exception as e:  # the artist's tracks would be missing from the library: a failure, library held back
+                fails.append({"artist": name, "title": "_artist.md", "path": str(folder), "why": _why(e)})
+                lost.append(name)
+                continue
+            artists.append(a)       # its tracks count in the library even if only its own page fails below
+            try:
+                text = artist_markdown(a)
+            except Exception as e:
+                fails.append({"artist": name, "title": "_artist.md", "path": str(folder), "why": _why(e)})
+                continue
+            emit(Path(folder) / "_artist.md", text)
         failed += fails
         try:
             lib = library_data(root.label, root.path, artists, fails, [(r.artist, r.title) for r in listed if not r.analysed])
@@ -1174,9 +1180,11 @@ def report_all(roots=None, emit=None) -> tuple[list[dict], list[dict]]:
             failed.append({"artist": root.label, "title": "_library.md", "path": str(root.path), "why": _why(e)})
             continue
         libs.append(lib)
-        if unlisted or not artists:
-            lib["not_written"] = ("%d folders could not be listed" % len(unlisted) if unlisted
-                                  else "no study could be read")
+        held = (["%d folders could not be listed" % len(unlisted)] if unlisted else []) + (
+            ["no artist summary for %s" % ", ".join(lost)] if lost else []) + (
+            ["no study could be read"] if not artists and not lost else [])
+        if held:
+            lib["not_written"] = "; ".join(held)
         else:
             emit(Path(root.path) / "_library.md", text)
     return libs, failed
@@ -1198,7 +1206,7 @@ def _main_all(args) -> int:
                 print("study: report: could not write %s: %s" % (path, _why(e)), file=sys.stderr, flush=True)
 
     libs, failed = report_all(None, emit)
-    if not libs:
+    if not libs and not failed:
         print("study: report: no analysed study under %s" % ", ".join(
             "%s=%s" % (r.label, r.path) for r in studymod._roots(None)), file=sys.stderr)
         return 1
@@ -1213,8 +1221,8 @@ def _main_all(args) -> int:
     for lib in held:
         print("study: report: %s/_library.md not written: %s" % (lib["path"], lib["not_written"]), file=sys.stderr)
     if failed or write_failed or held:
-        print("study: report: %d studies failed and were skipped, %d files could not be written" % (
-            len(failed), len(write_failed)), file=sys.stderr)
+        print("study: report: %d failures (studies, folders or reports skipped), %d files could not be written, "
+              "%d _library.md held back" % (len(failed), len(write_failed), len(held)), file=sys.stderr)
         return 1
     return 0
 

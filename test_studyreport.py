@@ -498,7 +498,7 @@ def test_a_broken_study_is_skipped_and_reported_and_the_run_exits_1(library_root
     assert study.main(["report", "--all", "--dry-run"]) == 1
     cap = capsys.readouterr()
     assert len(cap.out.splitlines()) == 5 + 3 + 1 and "Three [124 Am 8A]/report.md" not in cap.out
-    assert "skipped B/Three: KeyError" in cap.err and "1 studies failed and were skipped" in cap.err
+    assert "skipped B/Three: KeyError" in cap.err and "1 failures (studies, folders or reports skipped)" in cap.err
     lib, failed = _lib()
     assert [f["title"] for f in failed] == ["Three"]
     md = studyreport.library_markdown(lib)
@@ -550,6 +550,29 @@ def test_an_artist_report_that_cannot_be_made_is_a_failure_and_the_rest_is_writt
     libs, failed, out = _emitted()
     assert [(f["artist"], f["title"]) for f in failed] == [("B", "_artist.md")]
     assert out.count("_artist.md") == 2 and "_library.md" in out and "not_written" not in libs[0]
+    assert libs[0]["studies"] == 6       # B's tracks still count in the library; only its own page is lost
+
+
+def test_an_artist_summary_that_fails_holds_back_library_md(library_root, monkeypatch):
+    real = studyreport.artist_summary
+    monkeypatch.setattr(studyreport, "artist_summary", lambda name, *a: (_ for _ in ()).throw(TypeError("boom"))
+                        if name == "B" else real(name, *a))
+    libs, failed, out = _emitted()
+    assert "_library.md" not in out and libs[0]["not_written"] == "no artist summary for B"
+
+
+def test_a_library_step_crash_still_prints_the_failures_and_exits_1(library_root, monkeypatch, capsys):
+    monkeypatch.setattr(studyreport, "library_markdown", lambda lib: (_ for _ in ()).throw(TypeError("boom")))
+    assert study.main(["report", "--all", "--dry-run"]) == 1
+    err = capsys.readouterr().err
+    assert "skipped t/_library.md: TypeError: boom" in err and "no analysed study" not in err
+
+
+def test_a_nan_late_ms_is_no_value_and_a_lowercase_camelot_code_counts(library_root):
+    assert studyreport._CAMELOT.fullmatch("8a?") and not studyreport._CAMELOT.fullmatch("-")
+    st = type("St", (), {"layers": {"drums": type("L", (), {"data": {"stems": {"kick": {"roles": [
+        {"named": True, "late_ms": float("nan"), "hits": 9}, {"named": True, "late_ms": 7.5, "hits": 3}]}}}})()}})()
+    assert studyreport.kick_late_ms(st) == 7.5
 
 
 def test_no_readable_study_writes_no_library_md(library_root, monkeypatch):
