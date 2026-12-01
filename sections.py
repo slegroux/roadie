@@ -397,9 +397,10 @@ def _bar_db(path, edge_times, lowpass_hz=None):
     """Level of each bar of one stem, in dB. `edge_times` has n_bars + 1 entries.
 
     Streamed in blocks so a long set does not have to fit in memory: each block's
-    squared samples are added to the bar they fall in. With `lowpass_hz` the level
-    is read below that frequency (4th-order Butterworth, its state carried across
-    blocks so block edges leave no click).
+    squared samples are added to the bar they fall in. With `lowpass_hz` it returns
+    (full-band dB, dB below that frequency) from the same read, so the file is decoded
+    once (4th-order Butterworth, its state carried across blocks so block edges leave
+    no click); a lowpass at or above Nyquist reads as full band.
     """
     import scipy.signal as ss
     import soundfile as sf
@@ -412,17 +413,28 @@ def _bar_db(path, edge_times, lowpass_hz=None):
                       0, f.frames)
         n_bars = len(idx) - 1
         sums = np.zeros(n_bars)
+        low = np.zeros(n_bars)
         off = 0
+
+        def per_bar(v, local):
+            # Sum of squares inside each bar's span of this block: a running sum read
+            # at the bar edges (clipped to the block), not a bar lookup per sample.
+            cs = np.concatenate(([0.0], np.cumsum(v * v)))
+            return np.diff(cs[local])
+
         for block in f.blocks(blocksize=1 << 20, dtype="float32", always_2d=True):
             x = block.mean(axis=1).astype(np.float64)
+            local = np.clip(idx - off, 0, len(x))
+            sums += per_bar(x, local)
             if sos is not None:
-                x, zi = ss.sosfilt(sos, x, zi=zi)
-            bar = np.searchsorted(idx, np.arange(off, off + len(x)), side="right") - 1
-            ok = (bar >= 0) & (bar < n_bars)
-            sums += np.bincount(bar[ok], weights=x[ok] ** 2, minlength=n_bars)
+                y, zi = ss.sosfilt(sos, x, zi=zi)
+                low += per_bar(y, local)
             off += len(x)
     n = np.maximum(np.diff(idx), 1)
-    return 10.0 * np.log10(sums / n + 1e-12)
+    full = 10.0 * np.log10(sums / n + 1e-12)
+    if lowpass_hz is None:
+        return full
+    return full, (10.0 * np.log10(low / n + 1e-12) if sos is not None else full)
 
 
 def _activity(db):
@@ -632,13 +644,19 @@ def analyze_sections_by_stems(stems_dir, period, grid_t0, downbeat_sec=None,
                                "phrases; nothing to segment" % (n_bars, phrase_bars))
     edges = grid_t0 + period * (phase + BEATS_PER_BAR * np.arange(n_bars + 1))
 
-    db = {n: _bar_db(paths[n], edges) for n in used}
-    act = {n: a for n, a in ((n, _activity(v)) for n, v in db.items()) if a is not None}
     # The kick's PRESENCE is read under KICK_LOWPASS_HZ; its full-band level still
-    # counts towards the section energy below.
-    kick_act = _activity(_bar_db(kick_path, edges, lowpass_hz=KICK_LOWPASS_HZ))
+    # counts towards the section energy below. Both come from one read of the stem.
+    kick_name = os.path.splitext(os.path.basename(kick_path))[0]
+    db, kick_low = {}, None
+    for n in used:
+        if n == kick_name:
+            db[n], kick_low = _bar_db(paths[n], edges, lowpass_hz=KICK_LOWPASS_HZ)
+        else:
+            db[n] = _bar_db(paths[n], edges)
+    act = {n: a for n, a in ((n, _activity(v)) for n, v in db.items()) if a is not None}
+    kick_act = _activity(kick_low) if kick_low is not None else None
     if kick_act is None:                  # nothing under 70 Hz (a high-tuned kick):
-        kick_act = act.get(os.path.splitext(os.path.basename(kick_path))[0])
+        kick_act = act.get(kick_name)
     if kick_act is None or "bass" not in act:
         return None                       # the kick or the bass stem is silent
     act["drums_kick"] = kick_act
