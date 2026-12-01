@@ -1163,10 +1163,13 @@ def cached_grid(stems_dir):
     """The grid last cached for these exact stems, or None.
 
     For the standalone section tools, which should snap to the grid the
-    arrangement was built on. Matched on cache version and the stem files
-    (names and sizes) only — NOT on detector or tempo override, because
-    the question here is "which grid did stems2live last use on this audio",
-    whatever options it ran with. Stale or unreadable caches give None.
+    arrangement was built on. Matched on the stem files (names and sizes)
+    only — NOT on detector, tempo override or cache version, because the
+    question here is "which grid did stems2live last use on this audio",
+    whatever options or Roadie it ran with: period, grid_t0 and downbeat_sec
+    mean the same in every version, and an older grid is still the one the
+    study's .als, drums and micro layers were built on. An older version says
+    so on stderr. Stale or unreadable caches give None.
     """
     if not os.path.isdir(stems_dir):
         return None
@@ -1181,11 +1184,16 @@ def cached_grid(stems_dir):
         return None
     want = _cache_fingerprint(paths, None, DEFAULT_DETECTOR, True)
     have = blob.get("fingerprint") or {}
-    if have.get("version") != want["version"] or _stems_id(have) != _stems_id(want):
+    version = have.get("version")
+    if not isinstance(version, int) or version > want["version"] or _stems_id(have) != _stems_id(want):
         return None
     res = blob.get("result") or {}
     if not all(k in res for k in ("period", "grid_t0", "downbeat_sec")):
         return None
+    if version < want["version"]:
+        sys.stderr.write("%s was written by an older Roadie (grid cache v%d, now v%d): using its "
+                         "grid as is; `roadie load` refits it\n"
+                         % (os.path.join(stems_dir, CACHE_NAME), version, want["version"]))
     return res
 
 
@@ -1767,8 +1775,8 @@ def analyze_alignment(stems_dir_or_audio, override_tempo=None, detector=DEFAULT_
         "warp_map": warp_map,
         "primary_stem": os.path.basename(primary_stem),
         "beat_count": int(len(beats)),
-        # Wrapped into one beat for the report only: every step above ran on the
-        # unwrapped value, so its beat indices (and the bar phase) are untouched.
+        # Already inside the first beat: the anchor step moved t0 and the beat indices
+        # together, so the bar phase above was read on the same origin.
         "grid_t0": float(round(t0, 4)),
         "inlier_count": int(inliers.sum()),
         "inlier_fraction": float(round(inlier_fraction, 4)),

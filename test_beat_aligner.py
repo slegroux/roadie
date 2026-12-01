@@ -787,6 +787,21 @@ class TestAlignmentCache:
         assert ba.read_cache(d, fp)["bpm"] == 125.003
         assert ba.cached_grid(d)["period"] == 0.48
 
+    def test_an_older_cache_version_still_gives_its_grid(self, tmp_path, capsys):
+        """The sections tools must snap to the grid the study was built on, whatever Roadie
+        wrote it: a version bump would otherwise re-track beats with no downbeat."""
+        paths = self._paths(tmp_path)
+        d = os.path.dirname(next(iter(paths.values())))
+        fp = ba._cache_fingerprint(paths, None, "heuristic")
+        grid = {"period": 0.48, "grid_t0": 0.01, "downbeat_sec": 0.97}
+        ba.write_cache(d, {**fp, "version": ba.CACHE_VERSION - 1}, grid)
+        assert ba.cached_grid(d) == grid
+        assert "older Roadie" in capsys.readouterr().err
+        ba.write_cache(d, {**fp, "version": ba.CACHE_VERSION + 1}, grid)     # from a newer Roadie
+        assert ba.cached_grid(d) is None
+        ba.write_cache(d, {**fp, "version": "5"}, grid)
+        assert ba.cached_grid(d) is None
+
     def test_changed_stem_size_invalidates(self, tmp_path):
         paths = self._paths(tmp_path)
         d = os.path.dirname(next(iter(paths.values())))
