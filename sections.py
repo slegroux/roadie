@@ -400,17 +400,27 @@ def _bar_db(path, edge_times, lowpass_hz=None):
     squared samples are added to the bar they fall in. With `lowpass_hz` it returns
     (full-band dB, dB below that frequency) from the same read, so the file is decoded
     once (4th-order Butterworth, its state carried across blocks so block edges leave
-    no click); a lowpass at or above Nyquist reads as full band.
+    no click); a lowpass at or above Nyquist reads as full band. The filter is causal,
+    so the low band is read at bar edges moved later by its group delay in the kick's
+    band (about 8 ms at 50 Hz): unshifted, a held low tone spills into the bar after it
+    stops, enough to keep a kick muffled by 22 dB reading as playing.
     """
     import scipy.signal as ss
     import soundfile as sf
     with sf.SoundFile(path) as f:
         sos = zi = None
+        shift = 0
         if lowpass_hz is not None and lowpass_hz < f.samplerate / 2:
             sos = ss.butter(4, lowpass_hz, "low", fs=f.samplerate, output="sos")
             zi = np.zeros((sos.shape[0], 2))
+            # Group delay at f0 from the phase slope across 1 Hz, read off the sections
+            # (the transfer-function form is ill-conditioned this far under Nyquist).
+            f0 = min(50.0, 0.7 * lowpass_hz)
+            _, h = ss.sosfreqz(sos, worN=[f0 - 0.5, f0 + 0.5], fs=f.samplerate)
+            shift = int(round(-np.angle(h[1] / h[0]) / (2 * np.pi) * f.samplerate))
         idx = np.clip(np.round(np.asarray(edge_times) * f.samplerate).astype(np.int64),
                       0, f.frames)
+        idx_low = np.clip(idx + shift, 0, f.frames)
         n_bars = len(idx) - 1
         sums = np.zeros(n_bars)
         low = np.zeros(n_bars)
@@ -428,13 +438,16 @@ def _bar_db(path, edge_times, lowpass_hz=None):
             sums += per_bar(x, local)
             if sos is not None:
                 y, zi = ss.sosfilt(sos, x, zi=zi)
-                low += per_bar(y, local)
+                low += per_bar(y, np.clip(idx_low - off, 0, len(x)))
             off += len(x)
     n = np.maximum(np.diff(idx), 1)
     full = 10.0 * np.log10(sums / n + 1e-12)
     if lowpass_hz is None:
         return full
-    return full, (10.0 * np.log10(low / n + 1e-12) if sos is not None else full)
+    if sos is None:
+        return full, full.copy()
+    n_low = np.maximum(np.diff(idx_low), 1)
+    return full, 10.0 * np.log10(low / n_low + 1e-12)
 
 
 def _activity(db):
@@ -540,17 +553,21 @@ def _snap_bars(cuts, offset, phrase_bars, n_bars):
     return out
 
 
-def bar_activity(act, n_bars):
+def bar_activity(act, n_bars, kick_lowpass_hz=None):
     """Which stems play in which bar, for tools that read the arrangement bar by bar.
 
-    {"first_bar": 1, "bars": n, "stems": {stem: "0101..."}}, one character per bar from file bar
+    {"first_bar": 1, "bars": n, "stems": {stem: "0101..."}, "kick_lowpass_hz": f}, one character
+    per bar from file bar
     `first_bar`: "1" where the stem plays, from the same per-bar activity the sections come from
     (`_activity`, then `_hysteresis`). Not despeckled: the sections need a presence to hold for
     STEM_MIN_RUN bars to cut on, but a one-bar kick break is real and is kept here. A stem too
-    quiet to have an activity (`_activity` gave None) is absent, not all zeros.
+    quiet to have an activity (`_activity` gave None) is absent, not all zeros. `kick_lowpass_hz`
+    says how the drums_kick row was read: below that frequency (tom leakage kept out), or None for
+    full band (nothing under it; sections.json written before 2026-12 also lacks the key).
     """
     return {"first_bar": 1, "bars": int(n_bars),
-            "stems": {n: "".join("1" if x else "0" for x in _hysteresis(a)) for n, a in act.items()}}
+            "stems": {n: "".join("1" if x else "0" for x in _hysteresis(a)) for n, a in act.items()},
+            "kick_lowpass_hz": kick_lowpass_hz}
 
 
 def stem_labels(rows):
@@ -655,6 +672,7 @@ def analyze_sections_by_stems(stems_dir, period, grid_t0, downbeat_sec=None,
             db[n] = _bar_db(paths[n], edges)
     act = {n: a for n, a in ((n, _activity(v)) for n, v in db.items()) if a is not None}
     kick_act = _activity(kick_low) if kick_low is not None else None
+    kick_lowpass_hz = KICK_LOWPASS_HZ if kick_act is not None else None
     if kick_act is None:                  # nothing under 70 Hz (a high-tuned kick):
         kick_act = act.get(kick_name)
     if kick_act is None or "bass" not in act:
@@ -728,7 +746,7 @@ def analyze_sections_by_stems(stems_dir, period, grid_t0, downbeat_sec=None,
         "sections": sections,
         "method": "stems",
         "phrase_offset_bars": int(offset),
-        "bar_activity": bar_activity(act, n_bars),
+        "bar_activity": bar_activity(act, n_bars, kick_lowpass_hz),
     }
 
 

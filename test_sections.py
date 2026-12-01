@@ -1063,3 +1063,20 @@ def test_a_one_bar_kick_break_survives_in_bar_activity_but_not_in_the_sections(t
     res = _by_stems(_write_stems(tmp_path / "s", layout, 128))
     assert res["bar_activity"]["stems"]["drums_kick"][36:48] == "1111" + "0" + "1" * 7
     assert all(not (s["beat"] // 4 == 40) for s in res["sections"])
+
+
+def test_a_held_sub_kick_does_not_spill_into_the_muffled_bar_after_it(tmp_path):
+    """The kick is read through a causal 70 Hz lowpass. Read at the plain bar edges, a held
+    50 Hz kick spills its filter delay into the next bar: a bar muffled by 22 dB, 1 dB under the
+    'stopped' line, read as playing. The low band's edges are moved by the group delay."""
+    layout = {
+        "drums_kick": [(0, 48, 1.0, 50.0), (48, 56, 0.08, 50.0), (80, 112, 1.0, 50.0)],
+        "drums_hh": [(0, 48, 0.8, 4000 / 3), (64, 128, 0.8, 4000 / 3)],
+        "bass": [(16, 48, 0.9, 101.0), (64, 112, 0.9, 101.0)],
+        "synths": [(16, 128, 0.7, 102.0)],
+    }
+    res = _by_stems(_write_tones(tmp_path / "s", layout, 128))
+    kick = res["bar_activity"]["stems"]["drums_kick"]
+    assert kick[:48] == "1" * 48 and kick[48:56] == "0" * 8 and kick[80:112] == "1" * 32
+    from sections import KICK_LOWPASS_HZ
+    assert res["bar_activity"]["kick_lowpass_hz"] == KICK_LOWPASS_HZ
