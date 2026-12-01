@@ -745,7 +745,13 @@ def _write_stems(folder, layout, n_bars):
         gain = np.zeros(len(t))
         for a, b, amp in spans:
             gain[int(a * BAR_SEC * SR_STEMS):int(b * BAR_SEC * SR_STEMS)] = amp
-        tone = np.sin(2 * np.pi * (60 + 7 * len(name)) * t)
+        if name == "drums_kick":
+            # A kick is read under KICK_LOWPASS_HZ, so it is one there: a 50 Hz hit per beat
+            # (0.5 s), decayed by the next. A held 130 Hz tone would be read off the gate's
+            # click, and the filter's delay would carry a held tone into the bar after a gate.
+            tone = np.sin(2 * np.pi * 50 * t) * np.exp(-(t % 0.5) / 0.08)
+        else:
+            tone = np.sin(2 * np.pi * (60 + 7 * len(name)) * t)
         sf.write(str(folder / (name + ".wav")), (gain * tone).astype("float32"), SR_STEMS)
     return str(folder)
 
