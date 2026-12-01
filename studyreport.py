@@ -25,6 +25,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -557,6 +558,9 @@ def write_report(st: studymod.Study, text: str) -> str:
     return write_file(st.root / "report.md", text)
 
 
+READ_BACK_WAITS = (2, 5, 10)      # seconds between read-backs while the new file is not yet listed
+
+
 def write_file(path: Path, text: str) -> str:
     """One generated file: on the pCloud mount through rclone (a temp file, `copyto`, a read-back compared), never
     through the mount; locally by a temp file and a rename. Returns where it went."""
@@ -565,8 +569,15 @@ def write_file(path: Path, text: str) -> str:
         with tempfile.TemporaryDirectory(prefix="roadie-report-") as tmp:
             Path(tmp, path.name).write_text(text)
             studymod._rclone("copyto", str(Path(tmp, path.name)), remote)
-        if studymod._remote_read(remote) != text:
-            raise OSError("%s: read back after writing and it is not what was written" % remote)
+        back = studymod._remote_read(remote)
+        for wait in READ_BACK_WAITS:    # a new file can be missing from its folder's listing for a moment after upload
+            if back is not None:
+                break
+            time.sleep(wait)
+            back = studymod._remote_read(remote)
+        if back != text:
+            raise OSError("%s: read back after writing and it is %s" % (
+                remote, "not listed in its folder" if back is None else "not what was written"))
         return remote
     tmp_path = path.with_name("." + path.name + ".tmp")
     try:

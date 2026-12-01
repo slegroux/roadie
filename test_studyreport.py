@@ -585,3 +585,16 @@ def test_a_bass_movement_without_duty_does_not_crash_the_artist_table(library_ro
     lib, failed = _lib()
     row = dict(lib["rows"][0], title="One", bass_movement="moving", bass_duty=None, micro=True)
     assert "moving, duty -" in studyreport.artist_markdown(studyreport.artist_summary("A", "x", [row], []))
+
+
+def test_a_new_file_not_yet_listed_is_read_back_again(tmp_path, monkeypatch):
+    """pCloud can leave a just-uploaded file out of its folder's listing for a moment (_library.md, 2026-12-01)."""
+    path, reads = tmp_path / "_library.md", iter([None, None, "# lib\n"])
+    monkeypatch.setattr(studyreport.keymod, "pcloud_remote", lambda p: "pcloud:S/_library.md")
+    monkeypatch.setattr(studyreport.studymod, "_rclone", lambda *a: "")
+    monkeypatch.setattr(studyreport.studymod, "_remote_read", lambda r: next(reads))
+    monkeypatch.setattr(studyreport, "READ_BACK_WAITS", (0, 0, 0))
+    assert studyreport.write_file(path, "# lib\n") == "pcloud:S/_library.md"
+    monkeypatch.setattr(studyreport.studymod, "_remote_read", lambda r: None)
+    with pytest.raises(OSError, match="not listed in its folder"):
+        studyreport.write_file(path, "# lib\n")
