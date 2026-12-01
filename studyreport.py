@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -919,6 +920,7 @@ def artist_markdown(a: dict) -> str:
 # ---- the library report
 
 LIBRARY_KIND = "library_report"
+_CAMELOT = re.compile(r"(\d{1,2})([AB])\??")   # "8A", or "8A?" for a detected key
 GENRE = "melodic techno/house"
 # The library is one genre (the user's decision, 2026-11-21). A study whose measured tempo is this far from the library's
 # median sits outside it: it is listed as an outlier and left out of the distributions and trends, not made a second genre.
@@ -974,8 +976,11 @@ def library_data(label: str, path, artists: list[dict], unreadable: list[dict], 
     genre = [x for x in rows if x["title"] not in out]
     keys = {}
     for x in genre:
-        if x["camelot"]:
-            k = keys.setdefault(x["camelot"], {"camelot": x["camelot"], "key": x["key"], "published": 0, "detected": 0})
+        m = _CAMELOT.fullmatch(x["camelot"] or "")      # a detected key's code carries "?"; "-" means no code
+        if m:
+            code = m.group(1) + m.group(2)
+            k = keys.setdefault(code, {"camelot": code, "key": (x["key"] or "").rstrip("?"), "published": 0, "detected": 0,
+                                       "order": (int(m.group(1)), m.group(2))})
             k["published" if x["key_reliable"] else "detected"] += 1
     pats = pattern_kinds(genre, PATTERN_KINDS + LIBRARY_KINDS)
     for g in pats:
@@ -1002,8 +1007,8 @@ def library_data(label: str, path, artists: list[dict], unreadable: list[dict], 
             "studies": len(rows), "artists_n": len(artists), "bpm_median": bpm_med, "outlier_bpm": OUTLIER_BPM,
             "outliers": outliers, "genre_tracks": len(genre), "artists": side,
             "aggregates": aggregates(genre, LIBRARY_AGGREGATES),
-            "keys": sorted(keys.values(), key=lambda k: (int(k["camelot"][:-1]), k["camelot"][-1])),
-            "no_key": sum(1 for x in genre if not x["camelot"]), "patterns": pats, "trend_min": TREND_MIN_TRACKS,
+            "keys": [{f: v for f, v in k.items() if f != "order"} for k in sorted(keys.values(), key=lambda k: k["order"])],
+            "no_key": sum(1 for x in genre if not _CAMELOT.fullmatch(x["camelot"] or "")), "patterns": pats, "trend_min": TREND_MIN_TRACKS,
             "quality": quality, "rows": rows}
 
 

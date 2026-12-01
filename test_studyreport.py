@@ -512,3 +512,14 @@ def test_name_artist_and_all_are_one_of_three(library_root, capsys):
     assert "one of the three" in capsys.readouterr().err
     assert study.main(["report", "--artist", "A", "--dry-run"]) == 0
     assert capsys.readouterr().out == "would write %s\n" % (library_root / "A" / "_artist.md")
+
+
+def test_a_detected_key_is_counted_under_its_plain_camelot_code(library_root):
+    """A detected key's code reads "8A?" in the study record; the library groups it with the published "8A"."""
+    marker = library_root / "A" / "One [124 Am 8A]" / "study.json"
+    rec = json.loads(marker.read_text())
+    rec["key_source"] = "detected"
+    marker.write_text(json.dumps(rec))
+    lib, failed = _lib()
+    assert failed == [] and lib["keys"] == [{"camelot": "8A", "key": "Am", "published": 4, "detected": 1}]
+    assert lib["no_key"] == 0 and "| 8A | Am | 4 | 1 |" in studyreport.library_markdown(lib)
