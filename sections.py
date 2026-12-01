@@ -415,7 +415,7 @@ def _bar_db(path, edge_times, lowpass_hz=None):
             zi = np.zeros((sos.shape[0], 2))
             # Group delay at f0 from the phase slope across 1 Hz, read off the sections
             # (the transfer-function form is ill-conditioned this far under Nyquist).
-            f0 = min(50.0, 0.7 * lowpass_hz)
+            f0 = min(50.0, 0.75 * lowpass_hz)
             _, h = ss.sosfreqz(sos, worN=[f0 - 0.5, f0 + 0.5], fs=f.samplerate)
             shift = int(round(-np.angle(h[1] / h[0]) / (2 * np.pi) * f.samplerate))
         idx = np.clip(np.round(np.asarray(edge_times) * f.samplerate).astype(np.int64),

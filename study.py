@@ -443,12 +443,11 @@ def _activity_layer(path: Path, act) -> Layer:
     mapped = {n for names in STEM_ROLES.values() for n in names}
     caveats = ["playing = the stem's level within 30 dB of its own loud level, per bar: a reading "
                "of the audio, not of notes"]
-    if "drums_kick" not in act["stems"]:
-        pass
-    elif act.get("kick_lowpass_hz"):
+    kick_hz = act.get("kick_lowpass_hz")
+    if "drums_kick" in act["stems"] and isinstance(kick_hz, (int, float)) and kick_hz > 0:
         caveats.append("drums_kick is read below %g Hz, so toms leaking into the kick stem do not "
-                       "count as a kick" % act["kick_lowpass_hz"])
-    else:
+                       "count as a kick" % kick_hz)
+    elif "drums_kick" in act["stems"]:
         caveats.append("drums_kick is read full band, so toms leaking into the kick stem can read "
                        "as a kick (re-run `roadie sections` for the below-70 Hz reading)")
     other = sorted(n for n in act["stems"] if n not in mapped)
