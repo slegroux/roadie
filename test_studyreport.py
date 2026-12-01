@@ -523,3 +523,42 @@ def test_a_detected_key_is_counted_under_its_plain_camelot_code(library_root):
     lib, failed = _lib()
     assert failed == [] and lib["keys"] == [{"camelot": "8A", "key": "Am", "published": 4, "detected": 1}]
     assert lib["no_key"] == 0 and "| 8A | Am | 4 | 1 |" in studyreport.library_markdown(lib)
+
+
+def _emitted(roots=None):
+    out = []
+    libs, failed = studyreport.report_all(roots, lambda path, text: out.append(Path(path).name))
+    return libs, failed, out
+
+
+def test_an_artist_folder_that_cannot_be_listed_fails_the_run_and_holds_back_library_md(library_root):
+    b = library_root / "B"
+    b.chmod(0)
+    try:
+        libs, failed, out = _emitted()
+    finally:
+        b.chmod(0o755)
+    assert [f["why"] for f in failed] == ["could not be listed"] and str(b) in failed[0]["title"]
+    assert "_library.md" not in out and libs[0]["not_written"] == "1 folders could not be listed"
+    assert out.count("report.md") == 4 and out.count("_artist.md") == 2      # A and C still get theirs
+
+
+def test_an_artist_report_that_cannot_be_made_is_a_failure_and_the_rest_is_written(library_root, monkeypatch):
+    real = studyreport.artist_markdown
+    monkeypatch.setattr(studyreport, "artist_markdown",
+                        lambda a: (_ for _ in ()).throw(TypeError("boom")) if a["artist"] == "B" else real(a))
+    libs, failed, out = _emitted()
+    assert [(f["artist"], f["title"]) for f in failed] == [("B", "_artist.md")]
+    assert out.count("_artist.md") == 2 and "_library.md" in out and "not_written" not in libs[0]
+
+
+def test_no_readable_study_writes_no_library_md(library_root, monkeypatch):
+    monkeypatch.setattr(studyreport, "study_record", lambda r, roots: (_ for _ in ()).throw(ValueError("broken")))
+    libs, failed, out = _emitted()
+    assert len(failed) == 6 and out == [] and libs[0]["not_written"] == "no study could be read"
+
+
+def test_a_bass_movement_without_duty_does_not_crash_the_artist_table(library_root):
+    lib, failed = _lib()
+    row = dict(lib["rows"][0], title="One", bass_movement="moving", bass_duty=None, micro=True)
+    assert "moving, duty -" in studyreport.artist_markdown(studyreport.artist_summary("A", "x", [row], []))

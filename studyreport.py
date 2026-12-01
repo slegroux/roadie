@@ -679,7 +679,7 @@ def kick_late_ms(st: studymod.Study) -> float | None:
     """Where the kick sits against the aligner's grid (drums.json: the median raw offset of the hits of the named kick
     role with the most hits, ms, positive late); None without drums.json or a named kick role with a value."""
     kick = (((st.layers["drums"].data or {}).get("stems") or {}).get("kick") or {})
-    roles = [r for r in kick.get("roles") or [] if r.get("named") and isinstance(r.get("late_ms"), (int, float))]
+    roles = [r for r in kick.get("roles") or [] if r.get("named") and isinstance(r.get("late_ms"), (int, float)) and math.isfinite(r["late_ms"])]
     return max(roles, key=lambda r: r.get("hits") or 0)["late_ms"] if roles else None
 
 
@@ -864,7 +864,7 @@ def artist_markdown(a: dict) -> str:
             ("bar %d%s%s" % (x["bass_entry"], f, "" if x["bass_before_drop"] is None else
                              ", before Drop 1" if x["bass_before_drop"] else ", with or after Drop 1"))
             if x["bass_entry"] is not None else "-",
-            ("%s, duty %.2f" % (x["bass_movement"], x["bass_duty"]) if x["bass_movement"] else "-") if x["micro"] else "missing: micro",
+            ("%s, duty %s" % (x["bass_movement"], _num(x["bass_duty"], "%.2f")) if x["bass_movement"] else "-") if x["micro"] else "missing: micro",
             ("%s, %s" % (x["progression"] or "no loop", "%g" % x["bars_per_chord"] if x["bars_per_chord"] else "-"))
             if x["micro"] else "missing: micro",
             _pct(x["vocal_share"]) if x["micro"] else "missing: micro"))
@@ -920,7 +920,7 @@ def artist_markdown(a: dict) -> str:
 # ---- the library report
 
 LIBRARY_KIND = "library_report"
-_CAMELOT = re.compile(r"(\d{1,2})([AB])\??")   # "8A", or "8A?" for a detected key
+_CAMELOT = re.compile(r"(\d{1,2})([AB])\??", re.IGNORECASE)   # "8A", or "8A?" for a detected key
 GENRE = "melodic techno/house"
 # The library is one genre (the user's decision, 2026-11-21). A study whose measured tempo is this far from the library's
 # median sits outside it: it is listed as an outlier and left out of the distributions and trends, not made a second genre.
@@ -978,9 +978,9 @@ def library_data(label: str, path, artists: list[dict], unreadable: list[dict], 
     for x in genre:
         m = _CAMELOT.fullmatch(x["camelot"] or "")      # a detected key's code carries "?"; "-" means no code
         if m:
-            code = m.group(1) + m.group(2)
+            code = m.group(1) + m.group(2).upper()
             k = keys.setdefault(code, {"camelot": code, "key": (x["key"] or "").rstrip("?"), "published": 0, "detected": 0,
-                                       "order": (int(m.group(1)), m.group(2))})
+                                       "order": (int(m.group(1)), m.group(2).upper())})
             k["published" if x["key_reliable"] else "detected"] += 1
     pats = pattern_kinds(genre, PATTERN_KINDS + LIBRARY_KINDS)
     for g in pats:
@@ -1135,11 +1135,14 @@ def report_all(roots=None, emit=None) -> tuple[list[dict], list[dict]]:
     emit = emit or (lambda path, text: None)
     libs, failed = [], []
     for root in roots:
-        listed = studymod.find_studies([root])
+        listed, errors, _ = studymod._scan([root])
         refs = [r for r in listed if r.analysed]
-        if not refs:
+        # A folder that cannot be listed would drop its studies from the library report without a word: each is a
+        # failure, and _library.md is then not written (it would replace the last good one with a partial one).
+        unlisted = [{"artist": "(folder)", "title": e, "path": e, "why": "could not be listed"} for e in errors.get(root.label, [])]
+        if not refs and not unlisted:
             continue
-        by_folder, fails = {}, []
+        by_folder, fails = {}, list(unlisted)
         for r in refs:
             artist = by_folder.setdefault(r.root.parent, (r.artist, [], []))
             try:
@@ -1155,13 +1158,27 @@ def report_all(roots=None, emit=None) -> tuple[list[dict], list[dict]]:
         artists = []
         for folder, (name, rows, unreadable) in by_folder.items():
             if rows:
-                a = artist_summary(name, folder, rows, unreadable)
+                try:
+                    a = artist_summary(name, folder, rows, unreadable)
+                    text = artist_markdown(a)
+                except Exception as e:  # an artist report that cannot be made is a failure, not the end of the run
+                    fails.append({"artist": name, "title": "_artist.md", "path": str(folder), "why": _why(e)})
+                    continue
                 artists.append(a)
-                emit(Path(folder) / "_artist.md", artist_markdown(a))
-        lib = library_data(root.label, root.path, artists, fails, [(r.artist, r.title) for r in listed if not r.analysed])
-        libs.append(lib)
-        emit(Path(root.path) / "_library.md", library_markdown(lib))
+                emit(Path(folder) / "_artist.md", text)
         failed += fails
+        try:
+            lib = library_data(root.label, root.path, artists, fails, [(r.artist, r.title) for r in listed if not r.analysed])
+            text = library_markdown(lib)
+        except Exception as e:
+            failed.append({"artist": root.label, "title": "_library.md", "path": str(root.path), "why": _why(e)})
+            continue
+        libs.append(lib)
+        if unlisted or not artists:
+            lib["not_written"] = ("%d folders could not be listed" % len(unlisted) if unlisted
+                                  else "no study could be read")
+        else:
+            emit(Path(root.path) / "_library.md", text)
     return libs, failed
 
 
@@ -1169,8 +1186,8 @@ def _main_all(args) -> int:
     write_failed = []
 
     def emit(path, text):
-        if args.dry_run:
-            print("would write %s" % path, flush=True)
+        if args.dry_run:      # on stderr under --json, so stdout stays one JSON document
+            print("would write %s" % path, file=sys.stderr if args.json else sys.stdout, flush=True)
         elif args.write:
             try:
                 where = write_file(path, text)
@@ -1192,7 +1209,10 @@ def _main_all(args) -> int:
         print("\n".join(library_markdown(lib) for lib in libs), end="")
     for f in failed:
         print("study: report: skipped %s/%s: %s" % (f["artist"], f["title"], f["why"]), file=sys.stderr)
-    if failed or write_failed:
+    held = [lib for lib in libs if lib.get("not_written")]
+    for lib in held:
+        print("study: report: %s/_library.md not written: %s" % (lib["path"], lib["not_written"]), file=sys.stderr)
+    if failed or write_failed or held:
         print("study: report: %d studies failed and were skipped, %d files could not be written" % (
             len(failed), len(write_failed)), file=sys.stderr)
         return 1
