@@ -6,7 +6,7 @@
 #   roadie open <stems_dir> [opts]   new Live project from stems       (stems2als.sh)
 #   roadie sections <stems> [opts]   detect song sections              (sections.py)
 #   roadie drums <study | stems_dir> [--jobs N] [--json] [--no-write]  drum roles per stem and section (roadie_drums.py)
-#   roadie study list | show <name> [--json] | tag <name> --key K | report <name> [--write] [--json]  studies, their saved analyses, one study's report (study.py, studyreport.py)
+#   roadie study list | show <name> [--json] | tag <name> --key K | report <name> | --artist A | --all [--write] [--dry-run] [--json]  studies, their saved analyses, their reports (study.py, studyreport.py)
 #   roadie key <study|stems> [--json]  estimate the key from the bass and synths stems (roadie_analysis/key.py)
 #   roadie micro <study|stems> [--json] [--no-write]  bass, synths, vocal and drum patterns per section (roadie_analysis/micro.py)
 #   roadie scenes <stems_dir> [opts] build a Session View grid         (session_view.py)
@@ -148,7 +148,7 @@ case "$cmd" in
   open)     run_logged open     "$(first_dir "$@")" "$REPO/stems2als.sh" "$@" ;;
   sections) run_logged sections "$(first_dir "$@")" "$REPO/sections.py" "$@" ;;
   study)
-    # Read-only except `tag`, which writes one study.json, and `report --write`, which writes report.md; not logged.
+    # Read-only except `tag`, which writes one study.json, and `report --write`, which writes report.md, _artist.md and _library.md; not logged.
     PY="$REPO/.venv/bin/python"; [[ -x "$PY" ]] || PY=python3
     exec "$PY" "$REPO/study.py" "$@" ;;
   drums)
