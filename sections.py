@@ -374,6 +374,11 @@ STEM_ON = 0.5             # activity above which a stem counts as playing...
 STEM_OFF = 0.3            # ...and below which it has stopped (hysteresis)
 STEM_MIN_RUN = 4          # bars a presence state must hold to count
 STEM_SNAP_BARS = 1        # snap a boundary to the phrase grid only this close
+KICK_LOWPASS_HZ = 70.0    # the kick's presence is read below this: a drum split leaks
+                          # the toms into drums_kick at 70-200 Hz. On Sainte Vie
+                          # "Light Beams" the breakdown's kick stem dropped only 12 dB
+                          # full-band (still "playing") but 24 dB under 70 Hz (issue #8)
+VOCAL_MIN_RUN = 8         # vocals cut a section only when in or out for this many bars
 STEM_NOVELTY_BARS = 4     # window either side when scoring the phrase offset
 
 class SectionsTooShort(ValueError):
@@ -381,32 +386,68 @@ class SectionsTooShort(ValueError):
 
 
 # The stem file -> role table (STEM_ROLES) lives in study.py, shared with the study reader.
-# Presence of these drives the boundaries; vocals are reported, not cut on —
-# they chop in and out too often to mark a section.
+# Presence of these drives the boundaries and the labels. Vocals cut too, but only
+# on a change that holds VOCAL_MIN_RUN bars: they chop in and out too often for the
+# 4-bar rule, yet a vocal leaving for 8+ bars is how some tracks change section
+# while the groove plays on. They never enter the labels.
 STEM_CUT_ROLES = ("kick", "bass", "hats", "synths")
 
 
-def _bar_db(path, edge_times):
+def _bar_db(path, edge_times, lowpass_hz=None):
     """Level of each bar of one stem, in dB. `edge_times` has n_bars + 1 entries.
 
     Streamed in blocks so a long set does not have to fit in memory: each block's
-    squared samples are added to the bar they fall in.
+    squared samples are added to the bar they fall in. With `lowpass_hz` it returns
+    (full-band dB, dB below that frequency) from the same read, so the file is decoded
+    once (4th-order Butterworth, its state carried across blocks so block edges leave
+    no click); a lowpass at or above Nyquist reads as full band. The filter is causal,
+    so the low band is read at bar edges moved later by its group delay in the kick's
+    band (about 8 ms at 50 Hz): unshifted, a held low tone spills into the bar after it
+    stops, enough to keep a kick muffled by 22 dB reading as playing.
     """
+    import scipy.signal as ss
     import soundfile as sf
     with sf.SoundFile(path) as f:
+        sos = zi = None
+        shift = 0
+        if lowpass_hz is not None and lowpass_hz < f.samplerate / 2:
+            sos = ss.butter(4, lowpass_hz, "low", fs=f.samplerate, output="sos")
+            zi = np.zeros((sos.shape[0], 2))
+            # Group delay at f0 from the phase slope across 1 Hz, read off the sections
+            # (the transfer-function form is ill-conditioned this far under Nyquist).
+            f0 = min(50.0, 0.75 * lowpass_hz)
+            _, h = ss.sosfreqz(sos, worN=[f0 - 0.5, f0 + 0.5], fs=f.samplerate)
+            shift = int(round(-np.angle(h[1] / h[0]) / (2 * np.pi) * f.samplerate))
         idx = np.clip(np.round(np.asarray(edge_times) * f.samplerate).astype(np.int64),
                       0, f.frames)
+        idx_low = np.clip(idx + shift, 0, f.frames)
         n_bars = len(idx) - 1
         sums = np.zeros(n_bars)
+        low = np.zeros(n_bars)
         off = 0
+
+        def per_bar(v, local):
+            # Sum of squares inside each bar's span of this block: a running sum read
+            # at the bar edges (clipped to the block), not a bar lookup per sample.
+            cs = np.concatenate(([0.0], np.cumsum(v * v)))
+            return np.diff(cs[local])
+
         for block in f.blocks(blocksize=1 << 20, dtype="float32", always_2d=True):
             x = block.mean(axis=1).astype(np.float64)
-            bar = np.searchsorted(idx, np.arange(off, off + len(x)), side="right") - 1
-            ok = (bar >= 0) & (bar < n_bars)
-            sums += np.bincount(bar[ok], weights=x[ok] ** 2, minlength=n_bars)
+            local = np.clip(idx - off, 0, len(x))
+            sums += per_bar(x, local)
+            if sos is not None:
+                y, zi = ss.sosfilt(sos, x, zi=zi)
+                low += per_bar(y, np.clip(idx_low - off, 0, len(x)))
             off += len(x)
     n = np.maximum(np.diff(idx), 1)
-    return 10.0 * np.log10(sums / n + 1e-12)
+    full = 10.0 * np.log10(sums / n + 1e-12)
+    if lowpass_hz is None:
+        return full
+    if sos is None:
+        return full, full.copy()
+    n_low = np.maximum(np.diff(idx_low), 1)
+    return full, 10.0 * np.log10(low / n_low + 1e-12)
 
 
 def _activity(db):
@@ -456,6 +497,21 @@ def _despeckle(b, n=STEM_MIN_RUN):
     return b
 
 
+def _fill_gaps(b, n=STEM_MIN_RUN):
+    """Close off-runs shorter than `n` bars that sit between two on-runs: a vocal
+    sung in phrases with a bar's breath between them is one held vocal."""
+    b = b.copy()
+    i = 0
+    while i < len(b):
+        j = i
+        while j < len(b) and b[j] == b[i]:
+            j += 1
+        if not b[i] and i > 0 and j < len(b) and j - i < n:
+            b[i:j] = True
+        i = j
+    return b
+
+
 def _novelty(F, w=STEM_NOVELTY_BARS):
     """How much the stem mix changes at each bar: |mean(next w) - mean(prev w)|."""
     out = np.zeros(len(F))
@@ -497,17 +553,21 @@ def _snap_bars(cuts, offset, phrase_bars, n_bars):
     return out
 
 
-def bar_activity(act, n_bars):
+def bar_activity(act, n_bars, kick_lowpass_hz=None):
     """Which stems play in which bar, for tools that read the arrangement bar by bar.
 
-    {"first_bar": 1, "bars": n, "stems": {stem: "0101..."}}, one character per bar from file bar
+    {"first_bar": 1, "bars": n, "stems": {stem: "0101..."}, "kick_lowpass_hz": f}, one character
+    per bar from file bar
     `first_bar`: "1" where the stem plays, from the same per-bar activity the sections come from
     (`_activity`, then `_hysteresis`). Not despeckled: the sections need a presence to hold for
     STEM_MIN_RUN bars to cut on, but a one-bar kick break is real and is kept here. A stem too
-    quiet to have an activity (`_activity` gave None) is absent, not all zeros.
+    quiet to have an activity (`_activity` gave None) is absent, not all zeros. `kick_lowpass_hz`
+    says how the drums_kick row was read: below that frequency (tom leakage kept out), or None for
+    full band (nothing under it; sections.json written before 2026-12 also lacks the key).
     """
     return {"first_bar": 1, "bars": int(n_bars),
-            "stems": {n: "".join("1" if x else "0" for x in _hysteresis(a)) for n, a in act.items()}}
+            "stems": {n: "".join("1" if x else "0" for x in _hysteresis(a)) for n, a in act.items()},
+            "kick_lowpass_hz": kick_lowpass_hz}
 
 
 def stem_labels(rows):
@@ -601,14 +661,23 @@ def analyze_sections_by_stems(stems_dir, period, grid_t0, downbeat_sec=None,
                                "phrases; nothing to segment" % (n_bars, phrase_bars))
     edges = grid_t0 + period * (phase + BEATS_PER_BAR * np.arange(n_bars + 1))
 
-    db = {n: _bar_db(paths[n], edges) for n in used}
+    # The kick's PRESENCE is read under KICK_LOWPASS_HZ; its full-band level still
+    # counts towards the section energy below. Both come from one read of the stem.
+    kick_name = os.path.splitext(os.path.basename(kick_path))[0]
+    db, kick_low = {}, None
+    for n in used:
+        if n == kick_name:
+            db[n], kick_low = _bar_db(paths[n], edges, lowpass_hz=KICK_LOWPASS_HZ)
+        else:
+            db[n] = _bar_db(paths[n], edges)
     act = {n: a for n, a in ((n, _activity(v)) for n, v in db.items()) if a is not None}
-    if kick_path == paths.get("drums"):   # composite-only folder: it stands in for the kick
-        if "drums" not in act:
-            return None
-        act["drums_kick"] = act["drums"]
-    if "drums_kick" not in act or "bass" not in act:
+    kick_act = _activity(kick_low) if kick_low is not None else None
+    kick_lowpass_hz = KICK_LOWPASS_HZ if kick_act is not None else None
+    if kick_act is None:                  # nothing under 70 Hz (a high-tuned kick):
+        kick_act = act.get(kick_name)
+    if kick_act is None or "bass" not in act:
         return None                       # the kick or the bass stem is silent
+    act["drums_kick"] = kick_act
 
     def role(name):
         have = [act[n] for n in STEM_ROLES[name] if n in act]
@@ -616,13 +685,24 @@ def analyze_sections_by_stems(stems_dir, period, grid_t0, downbeat_sec=None,
 
     A = {r: role(r) for r in STEM_CUT_ROLES}
     present = {r: _despeckle(_hysteresis(A[r])) for r in STEM_CUT_ROLES}
-    vocals = _despeckle(_hysteresis(act["vocals"])) if "vocals" in act else np.zeros(n_bars, bool)
+    # Breaths between vocal phrases are filled BEFORE short runs are dropped: the
+    # other order folds a 7-on/1-off vocal into the off-run before each phrase.
+    vocals = (_despeckle(_fill_gaps(_hysteresis(act["vocals"])), VOCAL_MIN_RUN)
+              if "vocals" in act else np.zeros(n_bars, bool))
 
     state = np.stack([present[r] for r in STEM_CUT_ROLES], axis=1)
     change = [i for i in range(1, n_bars) if (state[i] != state[i - 1]).any()]
-    nov = _novelty(np.stack([A[r] for r in STEM_CUT_ROLES], axis=1))
+    vocal_change = [i for i in range(1, n_bars) if vocals[i] != vocals[i - 1]]
+    # The held vocal state votes on the phrase cycle too: a vocal cut is a cut, and a
+    # track whose only change is the vocal would otherwise snap it onto noise.
+    nov = _novelty(np.stack([A[r] for r in STEM_CUT_ROLES] + [vocals.astype(float)], axis=1))
     offset = estimate_phrase_offset(nov, phrase_bars)
+    # The stems' cuts win; a vocal cut is added only clear of every one of them, so
+    # a vocal pickup two bars before a drop cannot take the drop's boundary.
     cuts = _snap_bars(change, offset, phrase_bars, n_bars)
+    for v in _snap_bars(vocal_change, offset, phrase_bars, n_bars):
+        if all(abs(v - c) >= STEM_MIN_RUN for c in cuts):
+            cuts = sorted(cuts + [v])
     bounds = [0] + cuts + [n_bars]
 
     power = sum(10.0 ** (db[n] / 10.0) for n in used if n in act)
@@ -666,7 +746,7 @@ def analyze_sections_by_stems(stems_dir, period, grid_t0, downbeat_sec=None,
         "sections": sections,
         "method": "stems",
         "phrase_offset_bars": int(offset),
-        "bar_activity": bar_activity(act, n_bars),
+        "bar_activity": bar_activity(act, n_bars, kick_lowpass_hz),
     }
 
 
