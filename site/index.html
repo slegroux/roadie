@@ -195,6 +195,8 @@
   @media (max-width: 820px) {
     .pipe { grid-template-columns: 1fr 1fr; }
     .grid2 { grid-template-columns: 1fr; }
+    /* long commands scroll in their box instead of widening the page */
+    ol.install { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 520px) {
     .wrap { padding-inline: 16px; }
